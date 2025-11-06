@@ -1,36 +1,55 @@
 import numpy as np
-from .structure import Structure, BeamElement, Node
+from .structure import Structure
 
 
 class AnalysisResults:
-    """Almacena todos los resultados del análisis."""
+    """
+    Clase contenedora para los resultados del análisis.
+    """
 
-    def __init__(self):
-        self.global_displacements = None
-        self.reactions = None
-        self.element_forces = {}  # {elem_id: {"forces": [P1, V1, M1, P2, V2, M2]}}
-        self.diagram_data = {}  # {elem_id: {"x": [], "V": [], "M": [], "delta": []}}
-        self.structure = None
+    def __init__(
+        self, structure, displacements, reactions, element_forces, diagram_data
+    ):
+        self.structure = structure
+        self.displacements = displacements  # Desplazamientos nodales [Ux, Uy, Rz]
+        self.reactions = reactions  # Reacciones nodales [Fx, Fy, Mz]
+        self.element_forces = element_forces  # Fuerzas en extremos de elementos
+        self.diagram_data = diagram_data  # Puntos (x, y) para V, M, delta
 
 
 class StiffnessSolver:
-    """Implementa el método de rigideces para analizar la estructura."""
+    """
+    Implementa el Método de Rigideces para analizar la estructura.
+    """
 
-    def __init__(self, structure):
+    def __init__(self, structure: Structure):
         self.structure = structure
-        self.structure.define_dofs()  # Asigna GL
-
-        self.total_dofs = self.structure.total_dofs
-        self.num_free_dofs = len(self.structure.dof_free)
-
-        self.K_global = np.zeros((self.total_dofs, self.total_dofs))
-        self.F_global = np.zeros(self.total_dofs)
-        self.U_global = np.zeros(self.total_dofs)
-        self.Reactions = np.zeros(self.total_dofs)
+        self.K_global = None
+        self.F_global = None
+        self.FEM_global = None
+        self.U_global = None
+        self.Reactions = None
+        self.total_dofs = 0
 
     def assemble_global_matrices(self):
-        """Ensambla la Matriz de Rigidez Global (K) y el Vector de Cargas (F)."""
+        """
+        Ensambla la matriz de rigidez global (K) y el vector de fuerzas global (F)
+        a partir de los elementos de la estructura.
+        """
+        # 1. Asignar Grados de Libertad (GL)
+        self.structure.define_dofs()
+        self.total_dofs = self.structure.total_dofs
 
+        # 2. Inicializar K y F globales
+        self.K_global = np.zeros((self.total_dofs, self.total_dofs))
+        self.F_global = np.zeros(
+            self.total_dofs
+        )  # Vector de Cargas Nodales Equivalentes
+        self.FEM_global = np.zeros(
+            self.total_dofs
+        )  # Vector de Fuerzas de Empotramiento
+
+        # 3. Ensamblar K y F para cada elemento
         for elem in self.structure.elements.values():
             k_local = elem.get_local_stiffness_matrix()
             fem_local = elem.get_fixed_end_forces()
@@ -38,159 +57,175 @@ class StiffnessSolver:
             # Mapeo de GL locales a globales
             dof_map = [*elem.start_node.dof_map, *elem.end_node.dof_map]
 
+            # Ensamblaje (scatter)
             for i in range(6):
                 global_i = dof_map[i]
-                if global_i == -1:
-                    continue  # GL no válido (debería estar asignado)
 
-                # Ensamblar Vector de Cargas Global (F = -FEM)
-                # Las cargas equivalentes son opuestas a las fuerzas de empotramiento
-                self.F_global[global_i] += -fem_local[i]
+                # Sumar al vector FEM global
+                self.FEM_global[global_i] += fem_local[i]
 
                 for j in range(6):
                     global_j = dof_map[j]
-                    if global_j == -1:
-                        continue
-
-                    # Ensamblar Matriz de Rigidez Global
+                    # Sumar a la matriz K global
                     self.K_global[global_i, global_j] += k_local[i, j]
 
-        # Añadir cargas nodales (si las hubiera)
-        for node in self.structure.nodes.values():
-            for i in range(3):
-                global_dof = node.dof_map[i]
-                self.F_global[global_dof] += node.nodal_load[i]
+        # 4. Crear vector de cargas global F = P - FEM
+        #    (Asumiendo P = 0 por ahora, F = -FEM)
+        # TODO: Añadir cargas nodales P
+
+        # F_global es el vector de cargas nodales equivalentes (P_equiv = P_nodal - FEM)
+        # Por ahora P_nodal = 0, así que F_global = -FEM_global
+        self.F_global = -self.FEM_global
 
     def solve(self):
-        """Resuelve el sistema de ecuaciones para encontrar desplazamientos."""
+        """
+        Resuelve el sistema de ecuaciones [K]{U} = {F}
+        para encontrar desplazamientos y reacciones.
+        """
+        if self.K_global is None:
+            raise Exception(
+                "Se debe ensamblar las matrices primero (call assemble_global_matrices())."
+            )
 
-        # Particionamiento de matrices
-        free = self.structure.dof_free
-        restr = self.structure.dof_restrained
+        free_dofs = self.structure.dof_free
+        restr_dofs = self.structure.dof_restrained
 
+        # Particionamiento de la matriz
+        # [ K_ff  K_fr ] [ U_f ] = [ F_f ]
+        # [ K_rf  K_rr ] [ U_r ] = [ F_r + R_r ]
+
+        K_ff = self.K_global[np.ix_(free_dofs, free_dofs)]
+        K_fr = self.K_global[np.ix_(free_dofs, restr_dofs)]
+        K_rf = self.K_global[np.ix_(restr_dofs, free_dofs)]
+        K_rr = self.K_global[np.ix_(restr_dofs, restr_dofs)]
+
+        F_f = self.F_global[np.ix_(free_dofs)]
+        F_r = self.F_global[np.ix_(restr_dofs)]
+
+        # Asumimos U_r (desplazamientos en apoyos) = 0
+        # 1. Resolver para desplazamientos libres (U_f)
         # K_ff * U_f = F_f
-        K_ff = self.K_global[np.ix_(free, free)]
-        F_f = self.F_global[np.ix_(free)]
-
-        # Resolver para desplazamientos libres (U_f)
         try:
             U_f = np.linalg.solve(K_ff, F_f)
         except np.linalg.LinAlgError:
-            print(
-                "Error: La matriz de rigidez es singular. La estructura puede ser inestable."
-            )
+            print("Error: Matriz de rigidez singular. La estructura es inestable.")
             return None
 
-        # Reconstruir el vector de desplazamientos global
-        for i, dof in enumerate(free):
-            self.U_global[dof] = U_f[i]
+        # 2. Resolver para Reacciones (R_r)
+        # K_rf * U_f = F_r + R_r  =>  R_r = K_rf * U_f - F_r
 
-        # Calcular Reacciones (R_r = K_rf * U_f - F_r)
-        # F_r es el vector de cargas equivalentes en los apoyos
-        K_rf = self.K_global[np.ix_(restr, free)]
-        F_r = self.F_global[np.ix_(restr)]
+        # El F_r ya tiene el signo negativo de los FEMs
+        # R + F_r = K_rf @ U_f  (Donde F_r es la carga nodal aplicada, que es -FEM)
+        # R = K_rf @ U_f - F_r
+        self.Reactions = K_rf @ U_f - F_r  # CORREGIDO (era +)
 
-        self.Reactions = K_rf @ U_f + F_r  # F_r ya es -FEM_r
+        # 3. Ensamblar vector de desplazamientos global U
+        self.U_global = np.zeros(self.total_dofs)
+        np.put(self.U_global, free_dofs, U_f)
+        # np.put(self.U_global, restr_dofs, 0.0) # Ya es cero por defecto
 
-        # Creamos objeto de resultados
-        results = AnalysisResults()
-        results.global_displacements = self.U_global
+        # --- Post-Procesamiento ---
 
-        # Mapeamos reacciones a nodos
+        # Mapear desplazamientos globales a nodos
+        displacements_map = {}
+        for node in self.structure.nodes.values():
+            dof_map = node.dof_map
+            displacements_map[node.id] = self.U_global[dof_map]
+
+        # Mapear reacciones globales a nodos
         reactions_map = {}
-        idx = 0
-        for dof in restr:
-            # Encontrar a qué nodo y GL pertenece este 'dof'
-            for node in self.structure.nodes.values():
-                if dof in node.dof_map:
-                    dof_local_idx = node.dof_map.index(dof)
-                    if node.id not in reactions_map:
-                        reactions_map[node.id] = [0, 0, 0]
+        # Inicializar todas las reacciones a 0
+        for node in self.structure.nodes.values():
+            reactions_map[node.id] = np.zeros(3)
+        # Asignar las reacciones calculadas (solo existen en GL restringidos)
+        restr_dof_indices = {dof: i for i, dof in enumerate(restr_dofs)}
+        for node in self.structure.nodes.values():
+            for i in range(3):  # Ux, Uy, Rz
+                if node.restraints[i]:  # Si está restringido
+                    global_dof = node.dof_map[i]
+                    if global_dof in restr_dof_indices:
+                        reac_index = restr_dof_indices[global_dof]
+                        reactions_map[node.id][i] = self.Reactions[reac_index]
 
-                    # Guardamos la reacción. Multiplicamos por -1 porque
-                    # R = K_rf*U_f + F_r, pero F_r = -FEM_r.
-                    # La reacción física es opuesta a la fuerza interna del apoyo.
-                    # O más simple: self.Reactions ya es R = K_rf*U_f + F_eq_r
-                    reactions_map[node.id][dof_local_idx] = self.Reactions[idx]
-            idx += 1
-
-        results.reactions = reactions_map
-        results.structure = self.structure  # Guardamos la estructura
-
-        self.calculate_element_forces(results)
-        self.generate_diagram_data(results)
-
-        return results
-
-    def calculate_element_forces(self, results):
-        """Calcula las fuerzas internas (P, V, M) en los extremos de cada elemento."""
+        # Calcular fuerzas en extremos de elementos y datos de diagramas
+        element_forces_map = {}
+        diagram_data_map = {}
 
         for elem in self.structure.elements.values():
             dof_map = [*elem.start_node.dof_map, *elem.end_node.dof_map]
 
-            # Obtener vector de desplazamiento local del elemento
-            u_local = np.array([self.U_global[dof] for dof in dof_map])
+            # u_elem = Desplazamientos locales del elemento
+            u_elem = self.U_global[dof_map]
 
-            # Calcular fuerzas internas: f = k * u
-            f_internal = elem.get_local_stiffness_matrix() @ u_local
+            # q = k * u
+            q_elem = elem.get_local_stiffness_matrix() @ u_elem
 
-            # Sumar fuerzas de empotramiento: F_total = f + FEM
-            fem_local = elem.get_fixed_end_forces()
+            # fem = Fuerzas de empotramiento perfecto
+            fem_elem = elem.get_fixed_end_forces()
 
-            F_total = f_internal + fem_local
+            # P = q + fem (Fuerzas finales en extremos, convención ingeniero)
+            # P = [P1, V1, M1, P2, V2, M2]
+            P_elem = q_elem + fem_elem
 
-            results.element_forces[elem.id] = {"forces": F_total}
+            element_forces_map[elem.id] = P_elem
 
-    def generate_diagram_data(self, results, num_points=50):
-        """Genera puntos (x, y) para los diagramas de V, M y deflexión."""
+            # Generar datos para diagramas (V, M, delta)
+            diagram_data_map[elem.id] = self.generate_diagram_data(elem, u_elem, P_elem)
 
-        for elem in self.structure.elements.values():
-            L = elem.length
-            E = elem.E
-            I = elem.I
+        return AnalysisResults(
+            self.structure,
+            displacements_map,
+            reactions_map,
+            element_forces_map,
+            diagram_data_map,
+        )
 
-            # Carga distribuida (simplificado a la primera carga)
-            w = elem.loads[0] if elem.loads else 0.0
+    def generate_diagram_data(self, elem, u_elem, forces_at_ends, num_points=20):
+        """
+        Calcula los puntos (x, y) para los diagramas de V, M y deflexión
+        usando las fuerzas en los extremos (forces_at_ends) y
+        los desplazamientos (u_elem).
+        """
+        L = elem.length
+        E = elem.E
+        I = elem.I
 
-            # Fuerzas en extremos (en coordenadas locales del elemento)
-            # F_total = [P1, V1, M1, P2, V2, M2]
-            forces = results.element_forces[elem.id]["forces"]
-            V1 = forces[1]
-            M1 = forces[2]
+        # Carga (asumimos una sola carga 'w' por simplicidad)
+        w = elem.loads[0] if elem.loads else 0.0
 
-            # Desplazamientos en extremos (locales del elemento)
-            dof_map = [*elem.start_node.dof_map, *elem.end_node.dof_map]
-            u_global = results.global_displacements
-            v1 = u_global[dof_map[1]]
-            theta1 = u_global[dof_map[2]]
-            v2 = u_global[dof_map[4]]
-            theta2 = u_global[dof_map[5]]
+        # Fuerzas en extremos (convención local: V y M positivos hacia arriba y CCW)
+        V1 = forces_at_ends[1]
+        M1 = forces_at_ends[2]
 
-            x_abs_start = elem.start_node.x
-            x_rel = np.linspace(0, L, num_points)
-            x_abs = x_rel + x_abs_start
+        # Coordenadas X
+        x_abs_start = elem.start_node.x
+        x_rel = np.linspace(0, L, num_points)
+        x_abs = x_rel + x_abs_start
 
-            # Ecuaciones de viga
-            V_x = V1 - w * x_rel
+        # Ecuaciones de viga
+        V_x = V1 - w * x_rel
 
-            # CORRECCIÓN: El momento interno M(x) es -M1 + V1*x - (w*x^2)/2
-            # M1 (forces[2]) es el momento externo CCW+ en el nodo.
-            # Un M1 externo positivo (CCW) causa un momento interno negativo (hogging).
-            M_x = -M1 + V1 * x_rel - (w * x_rel**2) / 2
+        # CORRECCIÓN: El momento interno M(x) es -M1 + V1*x - (w*x^2)/2
+        # M1 (forces[2]) es el momento externo CCW+ en el nodo.
+        # Un M1 externo positivo (CCW) causa un momento interno negativo (hogging).
+        M_x = -M1 + V1 * x_rel - (w * x_rel**2) / 2
 
-            # Ecuación de deflexión (usando funciones de forma cúbicas)
-            x_norm = x_rel / L
-            N1 = 1 - 3 * x_norm**2 + 2 * x_norm**3
-            N2 = L * (x_norm - 2 * x_norm**2 + x_norm**3)
-            N3 = 3 * x_norm**2 - 2 * x_norm**3
-            N4 = L * (-(x_norm**2) + x_norm**3)
+        # Ecuación de deflexión (usando funciones de forma cúbicas)
+        x_norm = x_rel / L
 
-            delta_x = N1 * v1 + N2 * theta1 + N3 * v2 + N4 * theta2
+        # Desplazamientos nodales locales (solo grados de flexión)
+        v1 = u_elem[1]
+        theta1 = u_elem[2]
+        v2 = u_elem[4]
+        theta2 = u_elem[5]
 
-            results.diagram_data[elem.id] = {
-                "x_abs": x_abs,
-                "x_rel": x_rel,
-                "V": V_x,
-                "M": M_x,
-                "delta": delta_x,
-            }
+        # Funciones de forma de Hermite H1, H2, H3, H4
+        H1 = 1 - 3 * x_norm**2 + 2 * x_norm**3
+        H2 = L * (x_norm - 2 * x_norm**2 + x_norm**3)
+        H3 = 3 * x_norm**2 - 2 * x_norm**3
+        H4 = L * (-(x_norm**2) + x_norm**3)
+
+        # v(x) = H1*v1 + H2*theta1 + H3*v2 + H4*theta2
+        delta_x = H1 * v1 + H2 * theta1 + H3 * v2 + H4 * theta2
+
+        return {"x_abs": x_abs, "V": V_x, "M": M_x, "delta": delta_x}
